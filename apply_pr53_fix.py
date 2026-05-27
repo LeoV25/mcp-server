@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Apply the PR #53 fix to src/models.py at Docker build time.
+"""Apply Pydantic schema fixes to src/models.py at Docker build time.
 
-Reference: https://github.com/QuantConnect/mcp-server/pull/53
+Replaces PR #53's approach (which doesn't work in pydantic 2.13+).
 
-Fixes three bugs in the auto-generated models.py:
-  1. liveForm boolean fields (notifyInsights, notifyOrderEvents, autoRestart)
-     are returned as Python booleans by the QC API but the schema expects
-     string enums 'true'/'false'.
-  2. datetime fields return non-ISO format strings from QC; relax to plain str.
-  3. ParameterSet1 should be a RootModel, not a BaseModel.
+Strategy: change the type annotations of fields where the QC API returns
+data that doesn't match the auto-generated schema. We don't care about
+strict validation of these fields — we just need to deserialize them.
+
+Fixed fields:
+  - LiveForm.notifyInsights / notifyOrderEvents / autoRestart: API returns
+    Python booleans, schema expects 'true'/'false' string enums. Change to Optional[bool].
+  - Project.parameters: API returns lists (sometimes empty, sometimes with
+    items), schema expects ParameterSet1 or dict. Change to Optional[Any].
+  - BacktestResult.parameterSet, BacktestSummaryResult.parameterSet,
+    OptimizationBacktest.parameterSet: same root issue. Change to Optional[Any].
+  - datetime fields: API returns non-ISO strings. Shadow datetime with str.
+
+Reference: https://github.com/QuantConnect/mcp-server/pull/53 (insufficient on its own)
 """
 import sys
+import re
 from pathlib import Path
 
 MODELS = Path(__file__).parent / "src" / "models.py"
 src = MODELS.read_text()
 
-# Fix 1: shadow datetime with str after the import (avoids ISO 8601 validation)
+# Fix 1: shadow datetime with str (avoids ISO 8601 validation on QC's non-ISO strings)
 src = src.replace(
     "from datetime import datetime, time\nfrom enum import Enum",
     "from datetime import datetime, time\n"
@@ -24,51 +33,57 @@ src = src.replace(
     "from enum import Enum",
 )
 
-# Fix 2: inject BooleanStringEnum base class right before the first Enum class
-bool_enum = '''class BooleanStringEnum(Enum):
-    """Enum base that coerces Python booleans to 'true'/'false' string members."""
-    @classmethod
-    def _missing_(cls, value):
-        if isinstance(value, bool):
-            return cls('true') if value else cls('false')
-        if isinstance(value, str):
-            lower = value.strip().lower()
-            if lower in ('true', 'false'):
-                return cls(lower)
-        return None
-
-
-class Language(Enum):'''
-src = src.replace("class Language(Enum):", bool_enum)
-
-# Fix 3: change the three boolean enums to inherit from BooleanStringEnum
-for name in ("NotifyInsights", "NotifyOrderEvents", "AutoRestart"):
-    src = src.replace(
-        f"class {name}(Enum):",
-        f"class {name}(BooleanStringEnum):",
+# Fix 2: in LiveForm, replace the three problem field type annotations.
+# Use regex to match the full Annotated[Optional[<EnumName>], Field(...)] block.
+for field_name, enum_name in [
+    ("notifyInsights", "NotifyInsights"),
+    ("notifyOrderEvents", "NotifyOrderEvents"),
+    ("autoRestart", "AutoRestart"),
+]:
+    pattern = re.compile(
+        rf"({field_name}: Annotated\[\s*)Optional\[{enum_name}\]",
+        re.MULTILINE,
     )
+    new_src, n = pattern.subn(r"\1Optional[bool]", src)
+    if n != 1:
+        print(f"ERROR: expected exactly 1 replacement for {field_name}, got {n}", file=sys.stderr)
+        sys.exit(1)
+    src = new_src
 
-# Fix 4: ParameterSet1 should be a RootModel
-src = src.replace(
-    "class ParameterSet1(BaseModel):\n    RootModel: Annotated[List, Field(max_items=0)]",
-    "class ParameterSet1(RootModel):\n    root: Any = None",
-)
+# Fix 3: relax all parameters/parameterSet field types that reference ParameterSet1 to Any.
+# The Union[ParameterSet1, Dict[...]] pattern fails when the API returns a list.
+old_union = "Optional[Union[ParameterSet1, Dict[str, Union[str, float, int]]]]"
+new_type = "Optional[Any]"
+n = src.count(old_union)
+if n < 3:
+    print(f"ERROR: expected at least 3 ParameterSet1 unions, found {n}", file=sys.stderr)
+    sys.exit(1)
+src = src.replace(old_union, new_type)
+print(f"  Relaxed {n} ParameterSet1 union(s) to Optional[Any]")
 
-# Sanity checks - fail the Docker build loudly if anything didn't apply
+# Sanity checks
 required = [
     "datetime = str  # QC API returns non-ISO datetime strings",
-    "class BooleanStringEnum(Enum):",
-    "class NotifyInsights(BooleanStringEnum):",
-    "class NotifyOrderEvents(BooleanStringEnum):",
-    "class AutoRestart(BooleanStringEnum):",
-    "class ParameterSet1(RootModel):",
+    "notifyInsights: Annotated[",  # field exists
+    "Optional[bool]",  # at least one Optional[bool] now exists (was Optional[NotifyInsights])
 ]
-missing = [r for r in required if r not in src]
-if missing:
-    print("ERROR: PR #53 patch did not apply cleanly. Missing:", file=sys.stderr)
-    for m in missing:
-        print(f"  - {m}", file=sys.stderr)
-    sys.exit(1)
+forbidden = [
+    "Optional[NotifyInsights]",
+    "Optional[NotifyOrderEvents]",
+    "Optional[AutoRestart]",
+    "Optional[Union[ParameterSet1, Dict[str, Union[str, float, int]]]]",
+]
+for r in required:
+    if r not in src:
+        print(f"ERROR: required marker missing: {r!r}", file=sys.stderr)
+        sys.exit(1)
+for f in forbidden:
+    if f in src:
+        print(f"ERROR: forbidden pattern still present: {f!r}", file=sys.stderr)
+        sys.exit(1)
 
 MODELS.write_text(src)
-print("PR #53 fix applied successfully to src/models.py")
+print("Schema fix applied successfully to src/models.py")
+print("  - datetime shadowed with str")
+print("  - LiveForm bool fields use Optional[bool]")
+print("  - ParameterSet1 unions relaxed to Optional[Any]")
