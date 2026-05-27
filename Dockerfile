@@ -19,5 +19,10 @@ RUN uv sync --frozen
 # Copy source code
 COPY src/ src/
 
+# Apply PR #53 patch (fixes liveForm bool/enum schema bug)
+# https://github.com/QuantConnect/mcp-server/pull/53
+COPY apply_pr53_fix.py .
+RUN python apply_pr53_fix.py
+
 # Run the server
 CMD ["uv", "run", "src/main.py"]
