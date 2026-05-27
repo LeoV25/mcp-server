@@ -19,8 +19,8 @@ RUN uv sync --frozen
 # Copy source code
 COPY src/ src/
 
-# Apply PR #53 patch (fixes liveForm bool/enum schema bug)
-# https://github.com/QuantConnect/mcp-server/pull/53
+# Apply schema fixes (PR #53 + additional fixes for pydantic 2.13)
+# Reference: https://github.com/QuantConnect/mcp-server/pull/53
 COPY apply_pr53_fix.py .
 RUN python apply_pr53_fix.py
 
